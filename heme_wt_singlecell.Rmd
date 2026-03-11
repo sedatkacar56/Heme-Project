@@ -1,0 +1,325 @@
+---
+title: "Single-Cell RNA-seq Analysis: WT vs Heme-Treated Rat Lung"
+author: "[Researcher Name]"
+institute: "[University / Institution]"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.height = 8,
+  fig.width  = 12
+)
+```
+
+---
+
+## Project Overview
+
+This analysis examines single-cell transcriptomic changes in rat lung tissue following
+**4-week heme treatment (every other day)** using the
+[PARSE Biosciences](https://www.parsebiosciences.com/) split-pool barcoding platform.
+
+**Experimental design:**
+
+| Sample | Condition | Sex |
+|--------|-----------|-----|
+| Sample 1 | Wild-type (WT) | Male |
+| Sample 10 | Heme-treated | Male |
+
+**Key questions:**
+
+- What cell populations are present in WT vs Heme-treated lung?
+- Which endothelial subtypes are altered by heme treatment?
+- What genes are differentially expressed in general capillary (gCap) subtypes?
+
+---
+
+## 1. Setup
+
+```{r libraries}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+```
+
+> **Note on custom functions:** This analysis uses a set of in-house wrapper functions
+> (`plot_clusters`, `split_n_integrate`, `Transfer_Labels`, `downsample`, etc.) built on
+> top of Seurat to streamline repetitive steps. Core logic is documented inline.
+
+---
+
+## 2. Load Data
+
+PARSE single-cell data was pre-processed using `split-pipe` (v1.5.1).
+The two samples (WT and Heme) are loaded as Seurat objects and merged.
+
+```{r load-data}
+# Load pre-processed Seurat objects
+# Replace paths with your local data directory
+data_dir <- "[YOUR_DATA_PATH]"
+
+Sample_WT   <- readRDS(file.path(data_dir, "RatWT_Male_1_seurat.rds"))
+Sample_Heme <- readRDS(file.path(data_dir, "RatHeme_Male_10_seurat.rds"))
+
+# Merge into one object
+merge <- merge(
+  Sample_WT, y = Sample_Heme,
+  add.cell.ids = c("WT", "Heme"),
+  project = "WTHeme"
+)
+
+# Assign readable sample names
+merge$sample <- ifelse(merge$orig.ident == "Sample1", "WT", "Heme")
+
+# Quick overview
+table(merge$sample)
+```
+
+---
+
+## 3. Integration (RPCA)
+
+Samples are integrated using **Reciprocal PCA (RPCA)** to correct for batch effects
+while preserving biological variation.
+
+```{r integration}
+# Standard Seurat integration pipeline
+# split_n_integrate() is a wrapper that performs the steps below per sample split:
+#
+#   obj_list   <- SplitObject(merge, split.by = "sample")
+#   obj_list   <- lapply(obj_list, function(x) {
+#                   x <- NormalizeData(x)
+#                   x <- FindVariableFeatures(x)
+#                   x <- ScaleData(x)
+#                   x <- RunPCA(x)
+#                 })
+#   anchors    <- FindIntegrationAnchors(obj_list, reduction = "rpca")
+#   WTHeme     <- IntegrateData(anchors)
+#   WTHeme     <- ScaleData(WTHeme)
+#   WTHeme     <- RunPCA(WTHeme)
+#   WTHeme     <- FindNeighbors(WTHeme)
+#   WTHeme     <- FindClusters(WTHeme, resolution = 0.3)
+#   WTHeme     <- RunUMAP(WTHeme, dims = 1:30)
+
+WTHeme <- readRDS(file.path(data_dir, "WTHeme.rds"))  # pre-integrated object
+```
+
+---
+
+## 4. Cell Type Annotation
+
+Cell identities were transferred from a curated rat lung reference object
+using Seurat label transfer.
+
+```{r annotation}
+# Transfer_Labels() wraps FindTransferAnchors + TransferData
+# Reference contains columns: Last_Call, Marker_Ann, origin_of_cells_nounk
+
+# Load reference (path redacted for sharing)
+reference <- readRDS("[YOUR_REFERENCE_PATH]/rat_lung_reference.rds")
+
+# Transfer cell type labels
+WTHeme <- TransferData(
+  anchorset  = FindTransferAnchors(reference, query = WTHeme,
+                                    dims = 1:30, reduction = "pcaproject"),
+  refdata    = list(
+    Last_Call          = "Last_Call",
+    origin_of_cells    = "origin_of_cells_nounk"
+  )
+)
+```
+
+---
+
+## 5. UMAP — Full Dataset
+
+```{r umap-full, fig.width=14, fig.height=6}
+p1 <- DimPlot(WTHeme, group.by = "Last_Call",   label = TRUE, repel = TRUE) +
+        ggtitle("Cell Types") + NoLegend()
+
+p2 <- DimPlot(WTHeme, group.by = "sample",       label = FALSE) +
+        ggtitle("WT vs Heme")
+
+p1 | p2
+```
+
+```{r umap-split, fig.width=16, fig.height=7}
+DimPlot(WTHeme, group.by = "Last_Call",
+        split.by = "sample", label = TRUE, repel = TRUE) +
+  ggtitle("Cell Types by Condition") + NoLegend()
+```
+
+---
+
+## 6. Cell Composition — Contingency Table
+
+```{r contingency}
+# Cell type proportions per condition
+cell_counts <- as.data.frame(table(WTHeme$Last_Call, WTHeme$sample))
+colnames(cell_counts) <- c("CellType", "Sample", "Count")
+
+cell_counts <- cell_counts |>
+  group_by(Sample) |>
+  mutate(Proportion = Count / sum(Count) * 100)
+
+ggplot(cell_counts, aes(x = reorder(CellType, -Proportion), y = Proportion,
+                         fill = Sample)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "Cell Type", y = "Proportion (%)", title = "Cell Type Composition per Condition")
+```
+
+---
+
+## 7. Downsampling for Balanced Comparison
+
+To avoid bias from unequal cell numbers between conditions, the larger group
+is downsampled to match the smaller.
+
+```{r downsample}
+# Cell counts before downsampling
+table(WTHeme$sample)
+
+# Downsample to equal cell numbers per sample
+min_cells <- min(table(WTHeme$sample))
+
+set.seed(42)
+cells_keep <- WTHeme@meta.data |>
+  tibble::rownames_to_column("barcode") |>
+  group_by(sample) |>
+  slice_sample(n = min_cells) |>
+  pull(barcode)
+
+WTHeme_ds <- subset(WTHeme, cells = cells_keep)
+
+# Confirm balanced
+table(WTHeme_ds$sample)
+```
+
+```{r reintegrate-downsampled, eval=FALSE}
+# Re-integrate after downsampling (same RPCA pipeline as Section 3)
+# WTHeme_ds <- split_n_integrate(WTHeme_ds, reduction = "rpca")
+```
+
+---
+
+## 8. Endothelial Cell Subset
+
+Endothelial cells were selected based on annotation (`origin_of_cells`) and
+expression of the pan-endothelial marker **Pecam1**.
+
+```{r endo-subset}
+# Load pre-saved endothelial subset
+EndoHeme <- readRDS(file.path(data_dir, "endoheme.rds"))
+
+table(EndoHeme$sample)
+```
+
+```{r endo-markers, fig.width=12, fig.height=5}
+# Confirm endothelial identity
+FeaturePlot(EndoHeme, features = c("Pecam1", "Ptprc"),
+            ncol = 2, order = TRUE)
+```
+
+### 8.1 Re-integration of Endothelial Subset
+
+```{r endo-integration, eval=FALSE}
+# Re-integrate endothelial subset independently
+# EndoHeme <- split_n_integrate(EndoHeme, split_by = "sample")
+```
+
+### 8.2 Endothelial Subtype Annotation
+
+Endothelial subtypes were annotated by transferring labels from a validated
+reference (SuHx model endothelial reference).
+
+```{r endo-annotation}
+# Transferred column: Elhcall (endothelial hierarchy label)
+DimPlot(EndoHeme, group.by = "Elhcall", label = TRUE, repel = TRUE) +
+  ggtitle("Endothelial Subtypes") + NoLegend()
+```
+
+```{r endo-split-umap, fig.width=14, fig.height=6}
+DimPlot(EndoHeme, group.by = "Elhcall",
+        split.by = "sample", label = TRUE, repel = TRUE) +
+  ggtitle("Endothelial Subtypes: WT vs Heme") + NoLegend()
+```
+
+### 8.3 Proliferating Endothelial Cells
+
+```{r endo-prolif, fig.width=12, fig.height=5}
+FeaturePlot(EndoHeme, features = c("Mki67", "Pecam1"),
+            ncol = 2, order = TRUE)
+```
+
+---
+
+## 9. Differential Expression: Heme vs WT
+
+Differential expression analysis comparing **Heme vs WT** within the two main
+general capillary subtypes: **gCapC** and **gCapD**.
+
+```{r deg-gcap, eval=FALSE}
+# gCapC: Heme vs WT
+Idents(EndoHeme) <- "Elhcall"
+
+deg_gCapC <- FindMarkers(
+  EndoHeme,
+  ident.1   = "Heme",
+  ident.2   = "WT",
+  group.by  = "sample",
+  subset.ident = "gCapC",
+  logfc.threshold = 0.25,
+  min.pct   = 0.1
+)
+
+# gCapD: Heme vs WT
+deg_gCapD <- FindMarkers(
+  EndoHeme,
+  ident.1   = "Heme",
+  ident.2   = "WT",
+  group.by  = "sample",
+  subset.ident = "gCapD",
+  logfc.threshold = 0.25,
+  min.pct   = 0.1
+)
+
+# Top upregulated genes in each subtype
+head(deg_gCapC[order(-deg_gCapC$avg_log2FC), ], 20)
+head(deg_gCapD[order(-deg_gCapD$avg_log2FC), ], 20)
+```
+
+### 9.1 Visualize Top DEGs
+
+```{r deg-dotplot, eval=FALSE}
+top_genes <- c(
+  rownames(deg_gCapC)[1:10],
+  rownames(deg_gCapD)[1:10]
+)
+
+DotPlot(EndoHeme, features = unique(top_genes),
+        group.by = "Elhcall", split.by = "sample",
+        scale = TRUE) +
+  RotatedAxis() +
+  ggtitle("Top DEGs in gCapC and gCapD: Heme vs WT")
+```
+
+---
+
+## 10. Session Info
+
+```{r session}
+sessionInfo()
+```
